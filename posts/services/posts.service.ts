@@ -6,7 +6,8 @@ import {
     InternalServerErrorException,
     forwardRef,
     Inject,
-    BadRequestException
+    BadRequestException,
+    Logger
 } from '@nestjs/common';
 import { difference } from 'lodash';
 import { PostDocument, Posts } from '../schemas/post.schema';
@@ -19,7 +20,11 @@ import { normalizeForSearch } from '~core/helpers/string.helper';
 import { StorageService } from '~storage/services/storage.service';
 import { currentLanguage } from '~translations/helpers/translation.helper';
 import { extractBlobNames } from '~core/helpers/attachment.helper';
-import { extractEmbeddedAssets, createRichContentSignedUrlMap } from '../helpers/rich-text.helper';
+import {
+    extractEmbeddedAssets,
+    createRichContentSignedUrlMap,
+    injectSignedUrlsIntoRichText
+} from '../helpers/rich-text.helper';
 import { PostSaveRepository } from '~posts/repositories/post-save.repository';
 import { mapPostsToResponse } from '../helpers/post-mapping.helper';
 import { IParamQuery, IPopulate } from '~core/base/base-repository.interface';
@@ -46,6 +51,7 @@ import { HashtagService } from '~hashtags/services/hashtag.service';
 import { PostShareRepository } from '~posts/repositories/post-share.repository';
 import { UserBadgeEnum, BADGE_PRIORITY } from '~auth/enums/badge.enum';
 import { PostStatusEnum } from '~posts/enums/post-status.enum';
+import { PostRateLimitTypeEnum } from '~posts/enums/post-rate-limit-type.enum';
 import { POST_LIMIT_CONFIG } from '~core/constants/post.constant';
 import { BadgePostService } from './badge-post.service';
 import { BadgeAuthProgress } from '~badge-auth/types/badge-auth-progress.type';
@@ -64,6 +70,7 @@ import { convertToObjectId } from '~core/helpers/mongo.helper';
 
 @Injectable()
 export class PostsService {
+    private readonly logger = new Logger(PostsService.name);
     constructor(
         private readonly postRepository: PostRepository,
         private readonly categoryService: CategoryService,
@@ -82,61 +89,74 @@ export class PostsService {
         private readonly textToSpeechService: TextToSpeechService
     ) {}
 
+    /** Rate limit result type */
+    private readonly NO_LIMIT = { isLimited: false } as const;
+
     /**
      * Check if user exceeds post rate limit based on their badge
-     * @param authorId - Author's ObjectId
-     * @param badge - User's badge type
-     * @returns Object with isLimited flag and remainingMinutes if limited
      */
     private async checkPostRateLimit(
         authorId: ObjectId | string,
         badge: UserBadgeEnum
-    ): Promise<{ isLimited: boolean; remainingMinutes?: number }> {
-        // GOLD users bypass all limits
-        if (badge === UserBadgeEnum.GOLD) {
-            return { isLimited: false };
-        }
+    ): Promise<{
+        isLimited: boolean;
+        limitType?: PostRateLimitTypeEnum;
+        remainingMinutes?: number;
+        maxPosts?: number;
+    }> {
+        if (badge === UserBadgeEnum.GOLD) return this.NO_LIMIT;
 
         const config = POST_LIMIT_CONFIG[badge] || POST_LIMIT_CONFIG[UserBadgeEnum.NONE];
-        const nonDraftStatus = { $ne: PostStatusEnum.DRAFT };
-        const now = Date.now();
+        const cooldownResult = await this.checkCooldownLimit(authorId, config.cooldownMs);
+        if (cooldownResult.isLimited) return cooldownResult;
 
-        // Check cooldown: find most recent non-draft post
-        if (config.cooldownMs > 0) {
-            const [lastPost] = await this.postRepository.find({
-                where: { author: authorId, status: nonDraftStatus },
-                sort: { _id: -1 },
-                limit: 1,
-                select: 'createdAt'
-            });
+        const dailyResult = await this.checkDailyPostLimit(authorId, config.maxPostsPer24h);
+        if (dailyResult.isLimited) return dailyResult;
 
-            if (lastPost) {
-                const elapsed = now - lastPost.createdAt.getTime();
-                if (elapsed < config.cooldownMs) {
-                    const remainingMs = config.cooldownMs - elapsed;
-                    return { isLimited: true, remainingMinutes: Math.ceil(remainingMs / 60000) };
-                }
-            }
-        }
+        return this.NO_LIMIT;
+    }
 
-        // Check 24h limit: count non-draft posts in last 24 hours
-        if (config.maxPostsPer24h < Infinity) {
-            const twentyFourHoursAgo = Date.now() - 86400000; // 24 * 60 * 60 * 1000
-            const toId = convertToObjectId(twentyFourHoursAgo);
-            const postCount = await this.postRepository.count({
-                where: {
-                    author: authorId,
-                    status: nonDraftStatus,
-                    _id: { $gte: toId }
-                }
-            });
+    /** Check cooldown between posts */
+    private async checkCooldownLimit(
+        authorId: ObjectId | string,
+        cooldownMs: number
+    ): Promise<{ isLimited: boolean; limitType?: PostRateLimitTypeEnum; remainingMinutes?: number }> {
+        if (cooldownMs <= 0) return this.NO_LIMIT;
 
-            if (postCount >= config.maxPostsPer24h) {
-                return { isLimited: true, remainingMinutes: 0 };
-            }
-        }
+        const [lastPost] = await this.postRepository.find({
+            where: { author: authorId, status: { $ne: PostStatusEnum.DRAFT } },
+            sort: { _id: -1 },
+            limit: 1,
+            select: 'createdAt'
+        });
 
-        return { isLimited: false };
+        if (!lastPost) return this.NO_LIMIT;
+
+        const elapsed = Date.now() - lastPost.createdAt.getTime();
+        if (elapsed >= cooldownMs) return this.NO_LIMIT;
+
+        const remainingMs = cooldownMs - elapsed;
+        return {
+            isLimited: true,
+            limitType: PostRateLimitTypeEnum.COOLDOWN,
+            remainingMinutes: Math.ceil(remainingMs / 60000)
+        };
+    }
+
+    /** Check daily post limit (24h window) */
+    private async checkDailyPostLimit(
+        authorId: ObjectId | string,
+        maxPostsPer24h: number
+    ): Promise<{ isLimited: boolean; limitType?: PostRateLimitTypeEnum; maxPosts?: number }> {
+        if (maxPostsPer24h >= Infinity) return this.NO_LIMIT;
+
+        const toId = convertToObjectId(Date.now() - 86400000);
+        const postCount = await this.postRepository.count({
+            where: { author: authorId, status: { $ne: PostStatusEnum.DRAFT }, _id: { $gte: toId } }
+        });
+
+        if (postCount < maxPostsPer24h) return this.NO_LIMIT;
+        return { isLimited: true, limitType: PostRateLimitTypeEnum.DAILY_LIMIT, maxPosts: maxPostsPer24h };
     }
 
     /**
@@ -159,20 +179,15 @@ export class PostsService {
             throw new NotFoundException({ translate: 'error.post.not_found' });
         }
 
-        // Generate signed URL map for rich content embedded assets
-        const richContentSignedUrls = await createRichContentSignedUrlMap(post.embeddedAssets, this.storageService);
-
         const distance = LocationHelper.calculateDistance(location, post.location);
+
         const mappedPost = await this.mapPostToResponse([post], userLoggedIn, new Map([[String(post._id), distance]]));
 
-        // Attach signed URLs to the mapped post
-        return {
-            ...mappedPost[0],
-            richContentSignedUrls
-        };
+        return mappedPost[0];
     }
 
     async mapPostToResponse(posts: Posts[], user: User, mapDistance?: Map<string, number>): Promise<Posts[]> {
+        await this.injectSignedUrlsToPostsContent(posts);
         return mapPostsToResponse(
             posts,
             user,
@@ -278,13 +293,8 @@ export class PostsService {
 
         await this.storageService.saveToTrackUserUpload(blobNames, createdPost._id);
 
-        // If rate limited, throw error after saving DRAFT
         if (rateLimitResult.isLimited) {
-            const minutes = rateLimitResult.remainingMinutes || 0;
-            throw new BadRequestException({
-                translate: 'error.post.rate_limit_saved_draft',
-                args: { minutes }
-            });
+            return Object.assign(createdPost, rateLimitResult);
         }
 
         await this.userStatisticService.updateUserStatistic(author._id, UserStatisticEnum.POSTS, 1);
@@ -393,7 +403,6 @@ export class PostsService {
         populateOptions: IPopulate<PostDocument>[]
     ): Promise<PostDocument | BadgeAuthProgress> {
         const rateLimitResult = await this.checkPostRateLimit(author._id, author.badge);
-
         await this.updateHashtags(postData, existingPost);
 
         const commonData = {
@@ -421,11 +430,7 @@ export class PostsService {
         });
 
         if (rateLimitResult.isLimited) {
-            const minutes = rateLimitResult.remainingMinutes || 0;
-            throw new BadRequestException({
-                translate: 'error.post.rate_limit_edit_saved_draft',
-                args: { minutes }
-            });
+            return Object.assign(updatedPost, rateLimitResult);
         }
 
         await this.userStatisticService.updateUserStatistic(author._id, UserStatisticEnum.POSTS, 1);
@@ -690,5 +695,43 @@ export class PostsService {
 
     async findOneOrFail(params: IParamQuery<PostDocument>): Promise<PostDocument> {
         return this.postRepository.findOneOrFail(params);
+    }
+
+    private async injectSignedUrlsToPostsContent(posts: Posts[]): Promise<void> {
+        const allAssets = new Set<string>();
+        const parsedContentsMap = new Map<string, any[]>();
+
+        for (const post of posts) {
+            if (post.content) {
+                const contentTrimmed = post.content.trim();
+
+                if (contentTrimmed.startsWith('[{')) {
+                    try {
+                        const parsedContent = JSON.parse(post.content);
+                        parsedContentsMap.set(String(post._id), parsedContent);
+
+                        const assetsFromContent = extractEmbeddedAssets(parsedContent);
+                        const postAssets = [...(post.embeddedAssets || []), ...assetsFromContent];
+
+                        postAssets.forEach((asset) => allAssets.add(asset));
+                    } catch (e) {
+                        this.logger.error(`Can not parse content JSON for post ${post._id}`, e);
+                    }
+                }
+            }
+        }
+
+        const uniqueAssets = Array.from(allAssets);
+        if (uniqueAssets.length === 0) return;
+
+        const richContentSignedUrls = await createRichContentSignedUrlMap(uniqueAssets, this.storageService);
+
+        for (const post of posts) {
+            const parsedContent = parsedContentsMap.get(String(post._id));
+            if (parsedContent && parsedContent.length > 0) {
+                const updatedContent = injectSignedUrlsIntoRichText(parsedContent, richContentSignedUrls);
+                post.content = JSON.stringify(updatedContent);
+            }
+        }
     }
 }

@@ -1,11 +1,14 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PostRepository } from '~posts/repositories/post.repository';
 import { AttachmentTypeEnum } from '~core/constants/post.constant';
-import { ModerationDelegate } from '../../content-moderation/delegates/moderation.delegate';
+import { PostStatusEnum } from '~posts/enums/post-status.enum';
+import { PostModerationStateEnum } from '~content-moderation/enums/post-moderation-state.enum';
+import { ModerationDelegate } from '~content-moderation/delegates/moderation.delegate';
 import { TextModerationService } from '~content-moderation/services/text-moderation.service';
 import { VideoStartModerationService } from '~content-moderation/services/video-start-moderation.service';
 import { ImageModerationService } from '~content-moderation/services/image-moderation.service';
 import { ModerationHelper } from '~content-moderation/helpers/moderation.helper';
+import { env } from '~config/env.config';
 import { isVideoBlobName } from '../helpers/rich-text.helper';
 
 @Injectable()
@@ -34,8 +37,17 @@ export class PostModerationService {
                 return;
             }
 
+            if (
+                !env.MODERATION.TEXT_MODERATION_ENABLED &&
+                !env.MODERATION.IMAGE_MODERATION_ENABLED &&
+                !env.MODERATION.VIDEO_MODERATION_ENABLED
+            ) {
+                await this.approvePostWithoutModeration(postId);
+                return;
+            }
+
             await Promise.all([
-                this.queueTextModeration(postId, post.title, post.content),
+                this.moderateText(postId, post.title, post.content),
                 this.queueAttachmentModeration(postId, post.attachments),
                 this.queueEmbeddedAssetModeration(postId, post.embeddedAssets)
             ]);
@@ -50,14 +62,37 @@ export class PostModerationService {
     }
 
     /**
-     * Queue text moderation for post title and content
+     * Queue text moderation job for post title and content
+     * @param postId - Post ID
+     * @param title - Post title
+     * @param content - Post content
      */
-    private async queueTextModeration(postId: string, title?: string, content?: string): Promise<void> {
-        if (!title && !content) return;
+    private async moderateText(postId: string, title?: string, content?: string): Promise<void> {
+        if (!env.MODERATION.TEXT_MODERATION_ENABLED) {
+            return;
+        }
 
-        await this.moderationDelegate.enqueue(this.textModerationService, {
-            postId,
-            textHash: ModerationHelper.getTextHash(title, content)
+        if (title || content) {
+            await this.moderationDelegate.enqueue(this.textModerationService, {
+                postId,
+                textHash: ModerationHelper.getTextHash(title, content)
+            });
+        }
+    }
+
+    /**
+     * Approve a post without going through moderation
+     * Sets the post status to PUBLISHED and moderation state to APPROVED
+     * @param postId - Post ID
+     */
+    async approvePostWithoutModeration(postId: string): Promise<void> {
+        await this.postRepository.updateOne({
+            where: { _id: postId },
+            data: {
+                moderationState: PostModerationStateEnum.APPROVED,
+                status: PostStatusEnum.PUBLISHED,
+                publishedAt: new Date()
+            }
         });
     }
 

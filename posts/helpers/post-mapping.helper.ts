@@ -35,20 +35,29 @@ export async function mapPostsToResponse(
                 isFollowingFn(post, user)
             ]);
 
-            _set(post, 'author.isFollowing', isFollowing);
-            post.author.userProfile = await addAvatarAndBannerUrls(post.author?.userProfile, storageService);
-            const showPhoneNumber = isShowPhoneNumber(post);
+            _set(mappedPost, 'author.isFollowing', isFollowing);
+
+            const mappedUserProfile = mappedPost.author?.userProfile
+                ? await addAvatarAndBannerUrls(mappedPost.author.userProfile, storageService)
+                : null;
+
+            const showPhoneNumber = isShowPhoneNumber(mappedPost);
             if (!showPhoneNumber) {
-                delete post.author.phoneNumber;
+                delete mappedPost.author.phoneNumber;
             }
 
+            // Build plain object so Mongoose getters/serialization don't drop the updated author.userProfile
+            const author = mappedPost.author && {
+                ...mappedPost.author,
+                userProfile: mappedUserProfile
+            };
             return {
                 distance: mapDistance?.get(String(postId)),
                 ...mappedPost,
-                userProfile: post.author?.userProfile,
+                author,
                 isLiked,
                 isSaved,
-                rejectReasons: ModerationHelper.translateReasons(post.rejectReasons)
+                rejectReasons: ModerationHelper.translateReasons(mappedPost.rejectReasons)
             };
         })
     );

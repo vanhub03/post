@@ -23,7 +23,7 @@ export class BadgePostService {
     ) {}
 
     async advanceNextStatus(post: PostDocument, author: User): Promise<PostDocument | BadgeAuthProgress> {
-        if (BadgeHelper.shouldVerifyBadgePhoneNumbers(author)) {
+        if (BadgeHelper.shouldVerifyBadgePost(author.badge)) {
             await this.postRepository.updateOne({
                 where: { _id: post._id },
                 data: { status: PostStatusEnum.PHONE_VERIFICATION }

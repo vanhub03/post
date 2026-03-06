@@ -68,7 +68,35 @@ export async function createRichContentSignedUrlMap(
 
     return urlMap;
 }
+/**
+ * @param richContent - The original Delta Ops array (containing blobName)
+ * @param urlMap - Map with structure { [blobName]: signedUrl }
+ * @returns A new Delta Ops array where blobName values are replaced with the actual URLs
+ */
+export function injectSignedUrlsIntoRichText(richContent: RichTextOp[], urlMap: Record<string, string>): RichTextOp[] {
+    if (!richContent || !Array.isArray(richContent)) {
+        return [];
+    }
 
+    return richContent.map((op) => {
+        const newOp = { ...op };
+
+        if (newOp.insert && typeof newOp.insert === 'object') {
+            if (isRichTextImageInsert(newOp.insert)) {
+                newOp.insert = {
+                    ...newOp.insert,
+                    image: urlMap[newOp.insert.image] || newOp.insert.image
+                };
+            } else if (isRichTextVideoInsert(newOp.insert)) {
+                newOp.insert = {
+                    ...newOp.insert,
+                    video: urlMap[newOp.insert.video] || newOp.insert.video
+                };
+            }
+        }
+        return newOp;
+    });
+}
 /**
  * Check if a blobName represents a video file based on extension
  * Used for determining moderation service to use
