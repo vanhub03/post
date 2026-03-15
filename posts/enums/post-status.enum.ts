@@ -1,7 +1,0 @@
-export enum PostStatusEnum {
-    PHONE_VERIFICATION = 'PHONE_VERIFICATION',
-    PENDING = 'PENDING',
-    PUBLISHED = 'PUBLISHED',
-    REJECTED = 'REJECTED',
-    DRAFT = 'DRAFT'
-}
